@@ -1,0 +1,182 @@
+// Copyright (c) 2017-2020 Xiamen Yaji Software Co., Ltd.
+CCEffect %{
+techniques:
+  - passes:
+      - vert: sprite-vs:vert
+        frag: sprite-fs:frag
+        depthStencilState:
+          depthTest: false
+          depthWrite: false
+        blendState:
+          targets:
+            - blend: true
+              blendSrc: src_alpha
+              blendDst: one_minus_src_alpha
+              blendDstAlpha: one_minus_src_alpha
+        rasterizerState:
+          cullMode: none
+        properties:
+          alphaThreshold: { value: 0.5 }
+          FOV: { value: 90, editor: { tooltip: "视场角", range: [1, 179] } }
+          y_rot:
+            { value: 0, editor: { tooltip: "y轴角度", range: [-360, 360] } }
+          x_rot:
+            { value: 0, editor: { tooltip: "x轴角度", range: [-360, 360] } }
+          textureSize: { value: [0, 0], editor: { tooltip: "纹理尺寸" } }
+          cull_back:
+            {
+              value: 0,
+              editor: { tooltip: "不显示背面, 0:关闭", range: [0, 1, 1] },
+            }
+
+}%
+
+CCProgram sprite-vs %{
+precision highp float;
+#include <builtin/uniforms/cc-global>
+#include <common/common-define>
+
+#if USE_LOCAL
+  #include <builtin/uniforms/cc-local>
+#endif
+
+#if SAMPLE_FROM_RT
+  // #include <common/common-define>
+#endif
+
+#if USE_FAKE3D
+  
+  // 'out/in mediump' 作用为 'varying' 
+  out mediump vec3 camera_pos;
+  out mediump vec2 offset;
+  
+  uniform Fake3D_vs {
+    vec2 textureSize;
+    float FOV;
+    float y_rot;
+    float x_rot;
+  };
+#endif
+
+in vec3 a_position;
+in vec2 a_texCoord;
+in vec4 a_color;
+
+out vec4 color;
+out vec2 uv0;
+
+vec4 vert() {
+  vec4 pos = vec4(a_position, 1);
+  
+  #if USE_FAKE3D
+    vec2 UV = a_texCoord;
+    float sin_b = sin(y_rot / 180.0 * PI);
+    float cos_b = cos(y_rot / 180.0 * PI);
+    float sin_c = sin(x_rot / 180.0 * PI);
+    float cos_c = cos(x_rot / 180.0 * PI);
+    
+    // Y轴旋转矩阵
+    mat3 inv_rot_mat_y = mat3(
+      vec3(cos_b, 0.0 , sin_b),
+      vec3(0.0 , 1.0 , 0.0),
+      vec3(-sin_b, 0.0 , cos_b)
+    );
+    
+    // X轴旋转矩阵
+    mat3 inv_rot_mat_x = mat3(
+      vec3(1.0 , 0.0 , 0.0),
+      vec3(0.0 , cos_c , - sin_c),
+      vec3(0.0 , sin_c , cos_c)
+    );
+    
+    // 合成的旋转矩阵
+    mat3 inv_rot_mat = inv_rot_mat_y * inv_rot_mat_x;
+    
+    // 计算投影角度的正切
+    float t = tan(FOV / 360.0 * PI);
+    float v = (0.5 / t) + 0.5;
+    
+    // 计算模拟的摄像机位置 和 偏移量
+    camera_pos = inv_rot_mat * vec3(UV - 0.5, 0.5 / t);
+    camera_pos.xy *= inv_rot_mat[2].z * v;
+    offset = inv_rot_mat[2].xy * v;
+    
+    pos.x += (UV.x - 0.5) * textureSize.x;
+    pos.y -= (UV.y - 0.5) * textureSize.y;
+    
+  #endif
+  
+  #if USE_LOCAL
+    pos = cc_matWorld * pos;
+  #endif
+  
+  #if USE_PIXEL_ALIGNMENT
+    pos = cc_matView * pos;
+    pos.xyz = floor(pos.xyz);
+    pos = cc_matProj * pos;
+  #else
+    pos = cc_matViewProj * pos;
+  #endif
+  
+  uv0 = a_texCoord;
+  #if SAMPLE_FROM_RT
+    CC_HANDLE_RT_SAMPLE_FLIP(uv0);
+  #endif
+  color = a_color;
+  
+  return pos;
+}
+}%
+
+CCProgram sprite-fs %{
+precision highp float;
+#include <builtin/internal/embedded-alpha>
+#include <builtin/internal/alpha-test>
+
+in vec4 color;
+
+#if USE_TEXTURE
+  in vec2 uv0;
+  #pragma builtin(local)
+  layout(set = 2, binding = 12)uniform sampler2D cc_spriteTexture;
+#endif
+
+#if USE_FAKE3D
+  in mediump vec3 camera_pos;
+  in mediump vec2 offset;
+  
+  uniform Fake3D_fs {
+    int cull_back;
+  };
+#endif
+
+vec4 frag() {
+  vec4 o = vec4(1, 1, 1, 1);
+  
+  #if USE_TEXTURE
+    o *= CCSampleWithAlphaSeparated(cc_spriteTexture, uv0);
+    #if IS_GRAY
+      float gray = 0.2126 * o.r + 0.7152 * o.g + 0.0722 * o.b;
+      o.r = o.g = o.b = gray;
+    #endif
+    
+    #if USE_FAKE3D
+      // 启用背面剔除 && 摄像机位置在背面 => 丢弃片段
+      if (cull_back != 0 && camera_pos.z <= 0.0)discard;
+      
+      // 将摄像机位置转换为屏幕上的 UV 坐标, 减去偏移量
+      vec2 uv = (camera_pos.xy / camera_pos.z).xy - offset;
+      
+      // 纹理采样, 加上 0.5 以调整偏移
+      o = texture(cc_spriteTexture, uv + 0.5);
+      
+      // 控制纹理的透明度，使超出范围的部分透明
+      o.a *= step(max(abs(uv.x), abs(uv.y)), 0.5);
+    #endif
+  #endif
+  
+  o *= color;
+  ALPHA_TEST(o);
+  return o;
+}
+}%
