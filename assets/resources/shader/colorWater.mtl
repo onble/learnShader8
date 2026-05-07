@@ -1,0 +1,42 @@
+{
+  "__type__": "cc.Material",
+  "_name": "",
+  "_objFlags": 0,
+  "__editorExtras__": {},
+  "_native": "",
+  "_effectAsset": {
+    "__uuid__": "4b29d2bb-fd59-49bd-919e-d2c03f7e099d",
+    "__expectedType__": "cc.EffectAsset"
+  },
+  "_techIdx": 0,
+  "_defines": [
+    {
+      "USE_TEXTURE": true
+    }
+  ],
+  "_states": [
+    {
+      "rasterizerState": {},
+      "depthStencilState": {},
+      "blendState": {
+        "targets": [
+          {}
+        ]
+      }
+    }
+  ],
+  "_props": [
+    {
+      "waveDirX": 7.6,
+      "waveDirY": 11.7,
+      "waveSpeed": 0.3,
+      "waveScale": 16.2,
+      "waveAmplitude": 6.7,
+      "rainbowSpeed": 4.7,
+      "paletteWaveInfluence": 3.05,
+      "rainbowIntensity": 1.2,
+      "saturation": 3.3,
+      "brightness": 0.5
+    }
+  ]
+}

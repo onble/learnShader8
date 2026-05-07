@@ -1,0 +1,262 @@
+// Copyright © 2017-2020 Xiamen Yaji Software Co., Ltd.
+// 参考:https://forum.cocos.org/t/topic/175643
+// 彩虹水波纹效果 shader
+CCEffect %{
+techniques:
+  - passes:
+      - vert: rainbow-wave-vs:vert
+        frag: rainbow-wave-fs:frag
+        depthStencilState:
+          depthTest: false
+          depthWrite: false
+        blendState:
+          targets:
+            - blend: true
+              blendSrc: src_alpha
+              blendDst: one_minus_src_alpha
+              blendDstAlpha: one_minus_src_alpha
+        rasterizerState:
+          cullMode: none
+        properties:
+          alphaThreshold: { value: 0.5 }
+          waveDirX:
+            {
+              value: 1.0,
+              editor:
+                {
+                  tooltip: "水波传播方向 X（与 waveDirY 组成方向向量；勿全为 0）",
+                },
+            }
+          waveDirY: { value: 1.0, editor: { tooltip: "水波传播方向 Y" } }
+          waveSpeed:
+            {
+              value: 2.0,
+              editor:
+                {
+                  tooltip: "水波扭曲速度（须 waveAmplitude>0 才能看到 UV扭曲；也会进 wave() 影响颜色「跟波」程度）",
+                },
+            }
+          waveScale: { value: 10.0, editor: { tooltip: "水波纹密度" } }
+          waveAmplitude:
+            {
+              value: 0.1,
+              editor:
+                {
+                  tooltip: "UV 扭曲强度：水波「鼓起来」靠它，建议 0.02～0.08；0 则只有颜色涟漪、贴图不形变",
+                },
+            }
+          rainbowSpeed:
+            {
+              value: 0.5,
+              editor:
+                {
+                  tooltip: "三色渐变转速：越大换色越快，与时间线性相关（建议 0.05～2）",
+                },
+            }
+          paletteWaveInfluence:
+            {
+              value: 0.75,
+              editor:
+                {
+                  tooltip: "颜色「水波感」：越大越按圆环/定向涟漪变色（推荐 0.6～1）；越小越接近整张贴图匀速渐变",
+                },
+            }
+          rainbowIntensity: { value: 0.8, editor: { tooltip: "叠加颜色强度" } }
+          waveColor0:
+            {
+              value: [1.0, 0.25, 0.25, 1.0],
+              editor: { type: color, displayName: "水波颜色 1" },
+            }
+          waveColor1:
+            {
+              value: [0.25, 1.0, 0.45, 1.0],
+              editor: { type: color, displayName: "水波颜色 2" },
+            }
+          waveColor2:
+            {
+              value: [0.35, 0.55, 1.0, 1.0],
+              editor: { type: color, displayName: "水波颜色 3" },
+            }
+          saturation: { value: 1.2, editor: { tooltip: "饱和度" } }
+          brightness: { value: 1.0, editor: { tooltip: "亮度" } }
+
+}%
+CCProgram rainbow-wave-vs %{
+precision highp float;
+#include <builtin/uniforms/cc-global>
+#if USE_LOCAL
+  #include <builtin/uniforms/cc-local>
+#endif
+#if SAMPLE_FROM_RT
+  #include <common/common-define>
+#endif
+in vec3 a_position;
+in vec2 a_texCoord;
+in vec4 a_color;
+
+out vec4 color;
+out vec2 uv0;
+
+vec4 vert() {
+  vec4 pos = vec4(a_position, 1);
+  
+  #if USE_LOCAL
+    pos = cc_matWorld * pos;
+  #endif
+  
+  #if USE_PIXEL_ALIGNMENT
+    pos = cc_matView * pos;
+    pos.xyz = floor(pos.xyz);
+    pos = cc_matProj * pos;
+  #else
+    pos = cc_matViewProj * pos;
+  #endif
+  
+  uv0 = a_texCoord;
+  #if SAMPLE_FROM_RT
+    CC_HANDLE_RT_SAMPLE_FLIP(uv0);
+  #endif
+  color = a_color;
+  
+  return pos;
+}
+}%
+
+CCProgram rainbow-wave-fs %{
+precision highp float;
+#include <builtin/internal/embedded-alpha>
+#include <builtin/internal/alpha-test>
+#include <builtin/uniforms/cc-global>
+
+in vec4 color;
+// 与 rainbow-wave-vs 的 out vec2 uv0 始终成对；勿放在 #if USE_TEXTURE 内，否则 USE_TEXTURE=0 时
+// Metal/SPIRV 链路的 VS/FS 接口不一致，易出现 Missing entry point / pipeline layout 报错。
+in vec2 uv0;
+
+#if USE_TEXTURE
+  #pragma builtin(local)
+  layout(set = 2, binding = 12)uniform sampler2D cc_spriteTexture;
+#endif
+
+// Constant 内避免 vec2+float 混排（部分 Metal/驱动对 UBO 步进敏感）；方向用两个 float，与 plasma_jet 等一致。
+uniform Constant {
+  vec4 waveColor0;
+  vec4 waveColor1;
+  vec4 waveColor2;
+  float waveDirX;
+  float waveDirY;
+  float waveSpeed;
+  float waveScale;
+  float waveAmplitude;
+  float rainbowSpeed;
+  float rainbowIntensity;
+  float saturation;
+  float brightness;
+  float paletteWaveInfluence;
+};
+
+// 在三种颜色间循环插值：0→1→2→0，t 为任意实数相位
+vec3 paletteThree(float t, vec3 c0, vec3 c1, vec3 c2) {
+  float x = fract(t) * 3.0;
+  float seg = floor(x);
+  float w = fract(x);
+  if (seg < 0.5) {
+    return mix(c0, c1, w);
+  }
+  if (seg < 1.5) {
+    return mix(c1, c2, w);
+  }
+  return mix(c2, c0, w);
+}
+
+// 水波纹函数 - 随机律动版本
+float wave(vec2 uv, float time) {
+  
+  // 使用多个不同频率和相位的正弦波创造随机效果
+  float wave1 = sin(uv.x * waveScale * 1.0 + time * waveSpeed * 0.8) * 0.5 + 0.5;
+  float wave2 = sin(uv.y * waveScale * 1.3 + time * waveSpeed * 1.2) * 0.5 + 0.5;
+  float wave3 = sin((uv.x + uv.y) * waveScale * 0.7 + time * waveSpeed * 0.6) * 0.5 + 0.5;
+  float wave4 = sin((uv.x - uv.y) * waveScale * 1.1 + time * waveSpeed * 1.4) * 0.5 + 0.5;
+  float wave5 = sin(uv.x * waveScale * 0.5 + uv.y * waveScale * 0.9 + time * waveSpeed * 0.9) * 0.5 + 0.5;
+  
+  // 添加噪声效果
+  float noise1 = sin(uv.x * 20.0 + time * 2.0) * sin(uv.y * 15.0 + time * 1.5) * 0.1;
+  float noise2 = cos(uv.x * 12.0 + time * 1.8) * cos(uv.y * 18.0 + time * 2.2) * 0.1;
+  
+  // 混合多个水波纹和噪声
+  float waveValue = (wave1 + wave2 + wave3 + wave4 + wave5) / 5.0 + noise1 + noise2;
+  
+  // 添加径向水波纹效果
+  float distance = length(uv - vec2(0.5, 0.5));
+  float radialWave = sin(distance * waveScale * 2.0 + time * waveSpeed * 0.7) * 0.3;
+  
+  // 最终混合
+  waveValue = (waveValue + radialWave) * 0.6;
+  
+  return clamp(waveValue, 0.0, 1.0);
+}
+
+vec4 frag() {
+  
+  vec4 o = vec4(1, 1, 1, 1);
+  
+  #if USE_TEXTURE
+    
+    float time = cc_time.x;
+    
+    // 计算水波纹偏移
+    float waveValue = wave(uv0, time);
+    
+    // 应用水波纹偏移到UV坐标 - 随机版本
+    vec2 waveOffset = vec2(
+      sin(uv0.x * waveScale * 1.2 + time * waveSpeed * 0.9) * waveAmplitude * 0.8 +
+      cos(uv0.y * waveScale * 0.8 + time * waveSpeed * 1.1) * waveAmplitude * 0.6,
+      cos(uv0.y * waveScale * 1.1 + time * waveSpeed * 0.7) * waveAmplitude * 0.8 +
+      sin(uv0.x * waveScale * 0.9 + time * waveSpeed * 1.3) * waveAmplitude * 0.6
+    );
+    
+    // 添加径向扭曲（中心点避免 normalize(0)）
+    vec2 center = vec2(0.5, 0.5);
+    vec2 fromCenter = uv0 - center;
+    float distance = length(fromCenter);
+    vec2 radialDir = distance > 0.0001 ? fromCenter / distance : vec2(1.0, 0.0);
+    vec2 radialOffset = radialDir * sin(distance * waveScale * 3.0 + time * waveSpeed * 0.5) * waveAmplitude * 0.3;
+    
+    vec2 distortedUV = uv0 + waveOffset + radialOffset;
+    
+    // 采样纹理
+    o *= CCSampleWithAlphaSeparated(cc_spriteTexture, distortedUV);
+    
+    // 颜色相位：同心圆涟漪 + 方向波 → 水波状色带；再与整体时间漂移、wave() 高度场混合
+    vec2 p = uv0 - center;
+    vec2 waveDirVec = vec2(waveDirX, waveDirY);
+    float wLen = length(waveDirVec);
+    vec2 wNorm = wLen > 0.0001 ? waveDirVec / wLen : vec2(1.0, 0.0);
+    float ringRipple = sin(distance * waveScale * 6.2831853 - time * waveSpeed * 1.65) * 0.5 + 0.5;
+    float dirRipple = sin(dot(p, wNorm) * waveScale * 6.2831853 + time * waveSpeed * 1.15) * 0.5 + 0.5;
+    float ripplePhase = mix(ringRipple, dirRipple, 0.45);
+    float timeDrift = time * rainbowSpeed;
+    float palettePhase = mix(timeDrift, ripplePhase * 1.15 + timeDrift * 0.2, clamp(paletteWaveInfluence, 0.0, 1.0))
+    + waveValue * paletteWaveInfluence * 0.22;
+    vec3 paletteColor = paletteThree(
+      palettePhase,
+      waveColor0.rgb,
+      waveColor1.rgb,
+      waveColor2.rgb
+    );
+    
+    vec3 finalColor = paletteColor * rainbowIntensity;
+    
+    // 应用饱和度和亮度调整
+    float gray = dot(finalColor, vec3(0.299, 0.587, 0.114));
+    finalColor = mix(vec3(gray), finalColor, saturation);
+    finalColor *= brightness;
+    
+    o.rgb = finalColor;
+  #endif
+  
+  o *= color;
+  ALPHA_TEST(o);
+  return o;
+}
+}%
